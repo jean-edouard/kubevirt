@@ -21,6 +21,7 @@ package virthandler
 
 import (
 	"fmt"
+	"os"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -33,6 +34,7 @@ import (
 
 	"kubevirt.io/kubevirt/pkg/controller"
 	"kubevirt.io/kubevirt/pkg/libvmi"
+	virtcache "kubevirt.io/kubevirt/pkg/virt-handler/cache"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
 )
 
@@ -214,6 +216,8 @@ type Arbiter struct {
 	vmiGlobalStore cache.Store
 	domainStore    cache.Store
 
+	ghostRecordStore *virtcache.GhostRecordStore
+
 	vmiExpectations *controller.UIDTrackingControllerExpectations
 
 	hasSynced func() bool
@@ -231,6 +235,7 @@ func NewArbiter(
 	vmiTargetInformer cache.SharedIndexInformer,
 	domainInformer cache.SharedInformer,
 	vmiGlobalStore cache.Store,
+	ghostRecordStore *virtcache.GhostRecordStore,
 	vmController *VirtualMachineController,
 	sourceController *MigrationSourceController,
 	targetController *MigrationTargetController,
@@ -245,6 +250,7 @@ func NewArbiter(
 		vmiTargetStore:   vmiTargetInformer.GetStore(),
 		vmiGlobalStore:   vmiGlobalStore,
 		domainStore:      domainInformer.GetStore(),
+		ghostRecordStore: ghostRecordStore,
 		vmController:     vmController,
 		sourceController: sourceController,
 		targetController: targetController,
@@ -286,12 +292,52 @@ func (a *Arbiter) Run(threadiness int, stopCh chan struct{}) {
 
 	a.enqueueUnclaimedDomains()
 
+	// Launchers can be orphaned long after virt-handler last looked at them,
+	// so unlike the domains above this cannot be a one-off at startup.
+	go wait.JitterUntil(a.enqueueOrphanedLaunchers, orphanedLauncherSweepInterval, 0.1, true, stopCh)
+
 	for range threadiness {
 		go wait.Until(a.runWorker, time.Second, stopCh)
 	}
 
 	<-stopCh
 	a.logger.Info("Stopping virt-handler arbiter.")
+}
+
+// orphanedLauncherSweepInterval is how often virt-handler looks for launchers
+// it adopted whose VMI has since left the cluster.
+const orphanedLauncherSweepInterval = time.Minute
+
+// enqueueOrphanedLaunchers queues the VMIs behind launcher sockets this node
+// adopted, whose VMI neither node-scoped informer serves and whose socket is
+// gone from the host. Such a VMI produces no domain and no informer event, so
+// nothing else would ever enqueue it, and the container disk and hotplug
+// mounts virt-handler made for it are known to no one else on the node.
+//
+// The ghost record is the only remaining trace, and it is a record of a
+// launcher this virt-handler adopted through ActivePods, not one it found on
+// disk. It is read in this direction only: it can trigger a teardown of state
+// that is already gone, and can never make virt-handler adopt a launcher.
+//
+// A socket that is still there means the launcher is still running and its
+// mounts are still in use, so those are left for a later sweep.
+func (a *Arbiter) enqueueOrphanedLaunchers() {
+	for _, record := range a.ghostRecordStore.List() {
+		vmiRef := v1.NewVMIReferenceWithUUID(record.Namespace, record.Name, record.UID)
+		key := controller.VirtualMachineInstanceKey(vmiRef)
+
+		_, onSource, _ := a.vmiSourceStore.GetByKey(key)
+		_, onTarget, _ := a.vmiTargetStore.GetByKey(key)
+		if onSource || onTarget {
+			continue
+		}
+		if _, err := os.Stat(record.SocketFile); err == nil {
+			continue
+		}
+
+		a.logger.Object(vmiRef).Infof("queueing cleanup for launcher %s, its VMI is gone", record.SocketFile)
+		a.queue.Add(key)
+	}
 }
 
 // enqueueUnclaimedDomains queues the domains on this host that neither node-scoped
