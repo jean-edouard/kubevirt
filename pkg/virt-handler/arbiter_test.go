@@ -22,6 +22,8 @@ package virthandler
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"os"
+	"path/filepath"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
@@ -32,6 +34,7 @@ import (
 
 	"kubevirt.io/kubevirt/pkg/controller"
 	"kubevirt.io/kubevirt/pkg/libvmi"
+	virtcache "kubevirt.io/kubevirt/pkg/virt-handler/cache"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
 )
 
@@ -174,6 +177,81 @@ var _ = Describe("Arbiter restart recovery", func() {
 
 		Expect(queue.Len()).To(BeZero())
 	})
+})
+
+var _ = Describe("Arbiter orphaned launcher sweep", func() {
+	const (
+		ns   = metav1.NamespaceDefault
+		name = "orphan-vmi"
+		uid  = "orphan-uid"
+	)
+
+	var (
+		arbiter *Arbiter
+		queue   workqueue.TypedRateLimitingInterface[string]
+		records *virtcache.GhostRecordStore
+		socket  string
+	)
+
+	orphanVMI := func() *v1.VirtualMachineInstance {
+		return libvmi.New(libvmi.WithName(name), libvmi.WithNamespace(ns), libvmi.WithUID(uid))
+	}
+
+	BeforeEach(func() {
+		queue = workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{Name: "arbiter-sweep-test"},
+		)
+		records = virtcache.InitializeGhostRecordCache(
+			virtcache.NewIterableCheckpointManager(GinkgoT().TempDir(), GinkgoT().TempDir()),
+		)
+		arbiter = &Arbiter{
+			logger:           log.Log.With("controller", "arbiter"),
+			queue:            queue,
+			vmiSourceStore:   cache.NewStore(cache.DeletionHandlingMetaNamespaceKeyFunc),
+			vmiTargetStore:   cache.NewStore(cache.DeletionHandlingMetaNamespaceKeyFunc),
+			ghostRecordStore: records,
+		}
+
+		socket = filepath.Join(GinkgoT().TempDir(), "launcher-sock")
+		Expect(records.Add(ns, name, socket, uid)).To(Succeed())
+	})
+
+	It("should queue cleanup for a launcher whose VMI and socket are both gone", func() {
+		arbiter.enqueueOrphanedLaunchers()
+
+		Expect(queue.Len()).To(Equal(1))
+	})
+
+	It("should queue cleanup even when a new VMI has reused the name", func() {
+		// The new VMI cannot start until the old record is out of the way:
+		// GetLauncherClient refuses to overwrite a record with a different UID.
+		reused := libvmi.New(libvmi.WithName(name), libvmi.WithNamespace(ns), libvmi.WithUID("a-new-uid"))
+		Expect(arbiter.vmiSourceStore.Add(reused)).To(Succeed())
+
+		arbiter.enqueueOrphanedLaunchers()
+
+		Expect(queue.Len()).To(Equal(1))
+	})
+
+	DescribeTable("should leave the record alone", func(prepare func()) {
+		prepare()
+
+		arbiter.enqueueOrphanedLaunchers()
+
+		Expect(queue.Len()).To(BeZero())
+	},
+		Entry("while the VMI is still served as a migration source", func() {
+			Expect(arbiter.vmiSourceStore.Add(orphanVMI())).To(Succeed())
+		}),
+		Entry("while the VMI is still served as a migration target", func() {
+			Expect(arbiter.vmiTargetStore.Add(orphanVMI())).To(Succeed())
+		}),
+		// The launcher is still running, so its mounts are still in use.
+		Entry("while the launcher socket is still there", func() {
+			Expect(os.WriteFile(socket, nil, 0600)).To(Succeed())
+		}),
+	)
 })
 
 var _ = Describe("Arbiter dispatch", func() {
